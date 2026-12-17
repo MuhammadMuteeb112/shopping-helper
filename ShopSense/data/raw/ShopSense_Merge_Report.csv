@@ -1,0 +1,9 @@
+metric,value,notes
+Datafiniti source rows,7299,Loaded successfully
+Datafiniti unique products,50,One row per product in master catalogue
+Datafiniti review rows,7299,Kept separately; linked by product_id
+Rows with missing review text,5,Retained; can be excluded during NLP training
+Rows with missing ratings,164,No sentiment label assigned
+Amazon Parquet file,train-00000-of-00001.parquet,"Present, but cannot be parsed in this runtime because a Parquet engine is unavailable"
+Amazon product matches,Not calculated,Requires Amazon Parquet converted to CSV or a Parquet-enabled environment
+Amazon enrichment fields,Blank,Intentionally blank; no prices/specifications fabricated

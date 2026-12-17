@@ -1,0 +1,848 @@
+SHOPSENSE | DAY 1 AND DAY 2 LEARNING NOTES
+
+SECTION 1. Project overview
+
+ShopSense helps a shopper narrow a catalogue using an English sentence. For
+example, "wireless headphones for online classes under $100" describes a
+device, a connection, a use and a price limit. A useful answer must separate
+what we can check from what we only hope is true.
+
+The backend turns the sentence into fields and searchable words. It compares
+eligible products with the words, studies available customer feedback and
+ranks up to three products. The console is the interface for Day 1. Each
+module is a normal Python file with functions that another interface can call.
+
+SECTION 2. Dataset understanding
+
+Datafiniti is a data provider. The original electronics export here has 7,299
+rows. Each row describes a review and repeats information about its product.
+The two downloaded copies are identical. We use the already separated CSV
+package once. A product is one item, a review is one customer's record, and
+a feature row holds additional details about one item. If a speaker has 100
+reviews, we still want only one speaker in a list of results.
+
+The master CSV has 50 unique product_id values. The features CSV has the same
+50 keys. The review CSV has 7,299 distinct review_id values linked by
+product_id. For example, many review rows can point to the same speaker.
+Separate files avoid repeating long product descriptions on every review.
+The merge report describes an earlier preparation step. It contains no
+products. We do not count it as shopping data.
+
+The local Amazon Parquet file contains 2,000 product listings, including
+books, electronics, video games and home products. It provides titles, lists
+of features and categories, prices, stores, average ratings and counts.
+An average of 4.5 from 500 ratings is one summary. It cannot tell us the
+text or sentiment of 500 individual reviews. A store can sell many brands.
+
+An ASIN is an Amazon Standard Identification Number. A parent ASIN may group
+variants. In this snapshot both sets of keys are unique and complete. We
+compare asin with parent_asin exactly. The one shared key B075WKS4D8 identifies
+an Ultimate Ears MEGABLAST speaker in both sources. Check variant information
+before applying this rule to other files. A similar name alone proves little.
+
+In data_loader.py, load_products reads the master CSV. clean_product_data
+keeps one row per valid product ID. load_reviews converts ratings and helpful
+votes to numbers and keeps missing recommendations distinct from False.
+load_product_features reads the feature CSV. inspect_dataset prints column
+types, missing counts and whole-row duplicates. read_amazon joins list items
+into readable text. add_amazon uses an outer merge, retaining keys on either
+side, and validates a one-to-one relationship. It preserves Datafiniti IDs
+and gives new products the prefix amazon- followed by the ASIN. Features and
+descriptions from Amazon are in the processed feature table.
+
+50 + 2,000 - 1 = 2,049 products. There are 49 Datafiniti-only and 1,999
+Amazon-only products. All 7,299 review rows survive, including five without
+text and 164 without ratings. Missing fields can overlap. We never fill
+a missing rating with zero stars. The 2,000 numerical Amazon prices have
+no currency. The other 49 prices are unknown. No exchange rates are used.
+
+prepare_data checks review links and calls save_processed_data to write
+products.csv, reviews.csv and product_features.csv in data/processed.
+If the optional Parquet file is absent, the three original CSV tables still
+work. The sources in data/raw are read only. The processed files can be rebuilt.
+
+SECTION 3. Python libraries
+
+A library gives us reusable code. A function accepts inputs and returns an
+answer. A module groups related functions. config.py holds shared settings.
+
+* Pandas reads files into DataFrames, tables with named columns, and joins,
+  groups and cleans rows. A Series is one column of values.
+* NumPy provides numerical arrays used for scores and predictions.
+* NLTK provides word processing tools and English language resources.
+* Scikit-learn provides the vectorizer, cosine similarity, classifier,
+  training split and evaluation metrics.
+* Joblib saves and reloads the trained pipeline so the next run can reuse it.
+* pathlib is part of Python. Path joins folders and filenames relative to
+  config.py, so opening the project from another directory still works.
+* PyArrow lets Pandas read Parquet, a column-oriented data format.
+  Matplotlib is on the requested dependency list. Day 1 draws no charts.
+
+SECTION 4. Text preprocessing
+
+normalize_text lowercases, expands common negative contractions and replaces
+punctuation and repeated spaces with a single space. "Amazing SOUND quality!"
+becomes "amazing sound quality". Empty or missing input becomes an empty string.
+Numbers survive, so "16GB RAM" becomes "16gb ram". Money and decimal units
+are parsed separately from the original query before punctuation is lost.
+
+tokenize_text uses NLTK wordpunct_tokenize to make a list of words.
+remove_stopwords removes frequent words such as "the" and "is". We keep no,
+not, never and nor because "not comfortable" differs from "comfortable".
+"This device is NOT comfortable." becomes "device not comfortable".
+
+Stemming cuts word endings using rules. PorterStemmer can turn "quality"
+into "qualiti", which is useful as a shared word fragment but hard to read.
+Try preprocess_text("Amazing SOUND quality!", method="stem") to see it.
+
+Lemmatization uses a dictionary to find a base word. WordNetLemmatizer with
+its default noun setting maps "mice" to "mouse" and "batteries" to "battery".
+It can leave verbs and adjectives unchanged. The small cache remembers
+previous word lookups. preprocess_text uses this method by default for both
+search and sentiment. It joins the tokens back into one string. We use one
+method at a time. NLTK downloads stopwords and WordNet if they are absent.
+
+SECTION 5. Requirement extraction
+
+Information extraction means turning a sentence into named values. In
+requirement_extraction.py extract_requirements returns device, budget,
+currency, purpose, features, brand and original_query. None means unknown.
+The original text is kept for display and for checking budget language.
+
+A dictionary maps each canonical name to ways people say it. For example
+cordless and Bluetooth both map to wireless. The first matching device and
+purpose in dictionary order win. Multiple features can match. contains uses
+word boundaries so "mousepad" does not trigger "mouse". Immediate negatives
+such as "not wired" are skipped. This simple rule does not understand every
+negative sentence. Brands come from a short list we can extend.
+
+A regular expression is a pattern. For example, \d+ means one or more
+digits and \s* means zero or more spaces. extract_budget recognizes amounts
+next to currency markers, or after a limit phrase like "less than". It strips
+thousands separators. "Under 100" gives 100 and no currency. "Below $100"
+uses USD as the convention for $. Rs by itself stays ambiguous. No bare
+model number is a budget. "Sony WH-1000XM5 headphones" gives brand Sony,
+device headphones and no budget. "Cordless ergonomic gaming mice under
+£45.50" yields mouse, gaming, wireless, comfortable, 45.50 and GBP.
+
+extract_capacities looks for numbers with GB or TB next to labels like RAM
+and SSD. We use 1 TB = 1024 GB as a comparison convention. "16GB RAM and
+1TB SSD" adds "16 GB ram", "1024 GB storage" and "ssd". Unlabelled numbers
+are ambiguous. We do not guess which one describes RAM.
+
+SECTION 6. Product search algorithms
+
+A computer needs numbers to compare text. Think of a table with one row per
+document and one column per vocabulary term. A simple Bag of Words stores
+counts. It loses word order. With n-grams we can keep short phrases. A
+unigram is one word like "sound". A bigram is two consecutive words like
+"sound quality". After stopword removal the neighbors can change.
+
+build_search_corpus creates one row per product_id. It joins the name,
+brand, categories, available descriptions, features, device label and the
+grouped review titles and bodies. The cleaned field is search_text.
+Grouping first prevents an item with many reviews taking all three places.
+Long review histories can still change the importance of words in a row.
+
+build_tfidf_index fits TfidfVectorizer once on the catalogue. lowercase=True,
+ngram_range=(1, 2) and max_features=10000 mean lowercased unigrams and
+bigrams with at most 10,000 vocabulary entries. The result is a sparse
+matrix. Most entries are zero, so we store the useful positions efficiently.
+
+Term frequency TF(t,d) is the count of term t in document d. Document
+frequency df(t) counts documents that contain t at least once. N is the
+number of documents. The default smoothed inverse document frequency is
+
+    IDF(t) = ln((1 + N) / (1 + df(t))) + 1
+    raw weight(t,d) = TF(t,d) x IDF(t)
+
+For 3 products, a word in every product has IDF 1. A word found in only one
+has IDF ln(4/2) + 1, about 1.693. Two mentions give a weight of 3.386
+before normalization. This helps distinctive terms stand out. Scikit-learn
+divides each nonzero vector by its Euclidean length (L2 normalization).
+
+calculate_similarity transforms the expanded query in the same vocabulary.
+The device and canonical features are added so synonyms share terms. We do
+not fit a new vocabulary for the query. Words outside the vocabulary have
+no column. For vectors q and d the cosine formula is
+
+    cosine(q,d) = (q dot d) / (length(q) x length(d))
+
+The dot product multiplies corresponding coordinates and adds them. With
+q = [1,1] and d = [1,0], cosine = 1 / (sqrt(2) x 1) = 0.707. The direction
+represents word mix. Identical nonzero directions score 1. With these
+nonnegative weights the score ranges from 0 to 1. A zero vector scores 0.
+
+search_products uses the final Amazon category or the Datafiniti title to
+identify the device. Accessory rules catch items such as mouse pads and
+memory kits. A known brand at the start of an Amazon title is a brand clue,
+not independent verification. A missing or unsupported device returns no
+results. The inspected file has no recognized smartphones. Five laptops
+remain after filtering. Rules can miss a product or misread a listing.
+
+check_requirements rejects conflicting known brands, insufficient labelled
+RAM or storage, opposing wired/wireless evidence, and over-budget prices in
+the same known currency. "Under" is strict. "Maximum" permits equality.
+There is no safe currency comparison for this snapshot, even for a small
+number. Unknown constraints are explicitly listed. Matching a phrase means
+the listing mentions it. It cannot guarantee comfort or quality. Reviews
+influence similarity but cannot verify specifications. A simple color check
+flags familiar title colors missing from the structured color field instead
+of treating a conflicting field as certain. The list of colors is limited.
+
+Only eligible rows are compared. aggregate_product_scores keeps the highest
+positive similarity per product ID. With one document per product this is a
+final safeguard. If at least TOP_N candidates explicitly mention the
+requested wired, wireless, Bluetooth or Wi-Fi connection, search returns
+that subset for ranking. Otherwise it keeps uncertain candidates as well
+and flags the gaps. This selection rule leaves the scoring formula intact.
+
+SECTION 7. Sentiment analysis
+
+Sentiment analysis estimates the attitude expressed by text. We use three
+classes. In sentiment_analysis.py one or two stars become negative, three
+become neutral, and four or five become positive. These are weak labels.
+Someone might praise a product but give two stars because of late delivery.
+We cannot assume a rating is a perfect reading of the words.
+
+Supervised learning means practising with examples that have target labels.
+Here X is cleaned review text and y is the label derived from stars. Ratings
+and source labels never enter the text vector. Missing ratings cannot teach
+a label. A review with words but no rating can still receive a prediction.
+
+train_sentiment_model uses 7,130 rows with text and a rating. It removes
+empty cleaned text and keeps the first instance of each cleaned wording for
+training and evaluation only. This limits exact repetition between splits
+but similar reviews and products can still occur on both sides. Conflicting
+labels on repeated text are a limitation. All original rows remain available
+for review statistics.
+
+train_test_split holds out 20 percent. Seed 42 makes the random split
+repeatable. Stratification keeps similar class proportions where possible.
+The Pipeline fits its own TF-IDF vocabulary and IDF on training text only.
+Using test documents to learn those values would leak test information.
+The search index and this classifier use separate vocabularies.
+
+Logistic Regression is a classifier. For each class k it computes
+
+    z_k = w_k dot x + b_k
+    P(k given x) = exp(z_k) / sum of exp(z_j) over all classes j
+
+Here x is a review vector, w is a list of learned word weights and b is
+an intercept. The softmax formula makes the probabilities sum to one.
+The highest probability wins. Training adjusts weights to lower the loss
+for incorrect predictions. max_iter=1000 sets an iteration limit. The
+random_state setting is 42. class_weight="balanced" gives more influence
+to rare classes. It cannot create additional neutral examples.
+
+For one class, TP counts correct predictions of that class, FP counts
+incorrect predictions of it and FN counts missed examples of it.
+
+    Accuracy = all correct predictions / all examples
+    Precision = TP / (TP + FP)
+    Recall = TP / (TP + FN)
+    F1 = 2 x precision x recall / (precision + recall)
+
+The report uses zero for undefined metrics. Support is the number of true
+examples. Macro F1 is the arithmetic mean of the three per-class F1 scores.
+Each class has the same influence. A weighted average instead uses support.
+
+Measured on this snapshot with 5,649 training and 1,413 test examples
+
+    Class        Precision   Recall    F1       Support
+    Negative       0.453      0.542    0.494      107
+    Neutral        0.206      0.299    0.244       87
+    Positive       0.948      0.902    0.924    1,219
+    Macro          0.536      0.581    0.554    1,413
+
+Accuracy was 83.72 percent. The confusion matrix has actual labels in rows
+and predicted labels in columns. Its diagonal shows correct predictions.
+
+    Actual         Negative    Neutral    Positive
+    Negative          58          31          18
+    Neutral           19          26          42
+    Positive          51          69       1,099
+
+Predicting positive every time would get 1,219/1,413 correct while missing
+all negative and neutral examples. Our model finds some of both, although
+neutral is especially difficult. These figures measure agreement with weak
+labels on this split. They do not guarantee equal performance on new stores.
+
+evaluate_model returns the metrics and full classification report. Joblib
+saves the fitted pipeline to models/sentiment.joblib. Only load a trusted
+model. predict_sentiment wraps predict_multiple_reviews for one review.
+Both apply the same cleaning as training and leave empty text unclassified.
+
+SECTION 8. Review insights
+
+classify_reviews predicts labels in a batch. get_product_review_insights
+selects rows by product_id and can also run the model on that subset.
+get_review_statistics separates the denominators so missing values do not
+act like negative votes.
+
+    Average rating = sum of valid stars / number of rated reviews
+    Positive percent = 100 x positive predictions / classified reviews
+    Recommended percent = 100 x yes answers / answered yes-or-no questions
+
+Neutral and negative percentages use the same denominator as positive.
+No observations means unknown, displayed as unavailable. A measured zero
+percent is different. Of 7,299 records, 7,135 have a rating and 7,292 have
+classifiable words. Five lack text and two more clean to empty. A total of
+5,908 people answered the recommendation question. Predictions on this
+catalogue include training examples. Use the held-out split in Section 7
+when discussing how well the classifier generalizes.
+
+get_common_positive_terms and get_common_negative_terms select one predicted
+class at a time. Counter counts cleaned single words and adjacent pairs
+inside each review. For "great sound great sound", the pair "great sound"
+appears twice. We never join the last word of one review with the first of
+another. Most frequent terms can be ordinary product names. The PNY memory
+kit has "ram" in both predicted classes. Read the surrounding sentences
+before calling a term an advantage or complaint.
+
+SECTION 9. Recommendation system
+
+recommendation.py takes the eligible rows from search_products. The price,
+device, capacity and connectivity checks have already run. rank_products
+keeps one row per product_id and asks for statistics without counting terms
+for every candidate. The input reviews should already have a sentiment
+column from classify_reviews. Use get_product_review_insights separately
+when you want common terms as well.
+
+calculate_product_score combines three values between zero and one.
+
+    S = cosine similarity
+    R = average rating / 5
+    P = predicted positive reviews / classified reviews
+    Final score = 0.60 x S + 0.25 x R + 0.15 x P
+
+The largest weight goes to relevance. Ratings summarize the stars.
+Predicted positive share adds a view of the written feedback. The weights
+come from config.py. They sum to 1. They are design choices. Ratings and
+sentiment can overlap because we used ratings to train the classifier.
+
+For S = 0.80, average stars = 4.5 and 90 positive predictions out of 100
+
+    R = 4.5 / 5 = 0.90
+    P = 90 / 100 = 0.90
+    Final score = 0.48 + 0.225 + 0.135 = 0.840
+
+The breakdown stores these three point contributions. NumPy clip keeps the
+numerical result in range. We use the mean of available individual ratings
+first and fall back to Amazon's supplied average. We never add an Amazon
+rating count to the number of review texts. Unavailable inputs earn zero
+points and their raw statistics stay unknown. No weights are redistributed.
+For S = 0.50 and no feedback, the score is 0.30. Missing review text can
+therefore disadvantage Amazon-only items. Small samples can be unreliable.
+The score is a ranking value, not a probability of satisfaction.
+
+get_top_recommendations returns up to TOP_N rows after sorting. TOP_N is 3.
+The console shows fewer if fewer qualify and never fills gaps with unrelated
+items. Unverified requirements remain visible and receive no extra bonus.
+
+SECTION 10. Complete execution flow
+
+In a VS Code terminal opened at nlp_project, enter
+
+    cd ShopSense
+    py -m pip install -r requirements.txt
+    py main.py
+
+The first install command is needed only if the packages are missing.
+If your terminal recognizes python, python main.py works too. The inspected
+Windows installation has the py launcher. Use the same Python environment
+for installation and execution. If NLTK data is missing, the first run may
+need an internet connection to fetch WordNet and English stopwords.
+
+At startup main.py rebuilds the processed tables, prints row counts, builds
+the product index and prepares review predictions. Indexing long text and
+loading WordNet can take a little time. load_model reuses the saved pipeline
+unless it is absent or the reviews CSV is newer. If you change how the
+model is trained, rerun train_sentiment_model to refresh the joblib file.
+If there is too little labelled data for training, the console can still
+rank using similarity and available ratings.
+
+Try "I need wireless headphones for online classes, comfortable design,
+good battery life and a budget under $100."
+
+1. Keep the original text for extraction. The cleaned words are also shown.
+2. Recognize headphones, online classes, wireless, comfortable, good battery,
+   a limit of 100 and USD. There is no requested brand.
+3. Use the device and known constraints to select candidate products.
+4. Clean the expanded query, transform it with the product TF-IDF index
+   and compute cosine similarities for the eligible rows.
+5. Look up predicted labels for the reviews of each product. Predicting once
+   before the loop saves work for repeated queries. Group counts and stars
+   by the product ID and calculate the weighted score.
+6. Show up to three products, including price evidence, matched words,
+   unknown requirements and the points from each part of the formula.
+   A listing without known currency cannot establish affordability.
+7. Type another query without reloading the index. Use quit or exit to end.
+
+The search and sentiment pipelines have different jobs. Search compares
+what someone wants with product documents. Sentiment uses a trained model
+to predict the attitude of individual reviews. The ranking rule combines
+their outputs. The Day 2 browser interface uses these same modules.
+
+SECTION 11. Viva preparation
+
+01. What problem does ShopSense solve?
+    It narrows a large catalogue using a shopper's words and customer feedback.
+
+02. Which parts are NLP?
+    Cleaning text, extracting fields, representing words numerically,
+    measuring textual relevance, classifying tone and counting review terms.
+
+03. Why keep three tables?
+    Product facts and extra details occur once per item. Reviews occur many
+    times. Separate tables avoid unnecessary duplication.
+
+04. What is a primary key?
+    A value that uniquely identifies a row, such as product_id in products.
+
+05. What is a foreign key?
+    A reference to another table. A review's product_id identifies its item.
+
+06. Why avoid joining by product name?
+    Similar titles can represent different colors, versions or accessories.
+
+07. Why use an outer join?
+    It preserves records that exist in only one source.
+
+08. Why is the product count 2,049?
+    There are 50 Datafiniti items and 2,000 Amazon listings with one shared key.
+
+09. What is the difference between missing and zero?
+    Zero is an observed quantity. Missing means we have no observation.
+
+10. Why do we keep an unrated review?
+    Its words can still help search and receive a sentiment prediction.
+
+11. Why retain the original query?
+    Normalization removes punctuation such as currency signs and decimal points.
+
+12. What is tokenization?
+    It divides text into smaller units such as individual words.
+
+13. Why remove stopwords?
+    Frequent function words often contribute little to product matching.
+
+14. Why keep "not"?
+    Removing it could turn a complaint into apparent praise.
+
+15. How does Porter stemming differ from lemmatization?
+    Porter cuts endings by rules. WordNet looks for a dictionary base form.
+
+16. Which is used by default?
+    WordNet noun lemmatization. It keeps readable forms like battery.
+
+17. What is a regular expression?
+    A pattern that recognizes text structures such as a currency and amount.
+
+18. How is a model number protected?
+    Digits alone do not count as money. We require a budget cue or currency.
+
+19. How does synonym mapping help?
+    A query for cordless equipment can match the canonical feature wireless.
+
+20. Why use word boundaries?
+    They prevent an accidental match such as mouse inside mousepad.
+
+21. Can this parser understand every sentence?
+    No. It relies on listed phrases and simple patterns, and selects only
+    one device and purpose. Complex exclusions and comparisons are difficult.
+
+22. What is a document in product search?
+    The combined listing and review text of one product ID.
+
+23. What does Bag of Words lose?
+    Ordinary word counts discard word order. Bigrams retain local word pairs.
+
+24. What is term frequency?
+    The number of times a term occurs in the current document.
+
+25. What does IDF measure?
+    How unusual a term is across documents. The smoothed value is
+    ln((1 + N) / (1 + df)) + 1.
+
+26. What is TF-IDF?
+    Term frequency multiplied by inverse document frequency. The vectorizer
+    then normalizes the row to unit length if it is nonzero.
+
+27. Why use TF-IDF instead of raw counts alone?
+    A common word can have many occurrences but little power to identify
+    a relevant product. IDF lowers its influence relative to rarer terms.
+
+28. Why limit vocabulary size?
+    A bound of 10,000 columns controls memory and processing cost. It can
+    also remove uncommon model names or useful phrases.
+
+29. How do you calculate cosine similarity?
+    Divide the dot product by the product of the two vector lengths.
+
+30. Why use cosine similarity?
+    It compares word patterns across different document lengths. Repeating
+    an entire document doubles its counts but leaves its direction unchanged.
+
+31. What happens to an unknown query word?
+    It has no feature in the learned vocabulary. An entirely unknown vector
+    has zero similarity in our implementation.
+
+32. Are high similarity scores proof that requirements are satisfied?
+    No. Similarity measures shared vocabulary. Structured checks examine
+    specific constraints and flag missing information separately.
+
+33. What are weak labels?
+    Convenient substitutes for hand-checked labels. Here star ratings
+    approximate the sentiment expressed in text.
+
+34. Why is Logistic Regression supervised?
+    It learns word weights from examples with known target classes.
+
+35. How can Logistic Regression classify three classes?
+    Each class gets a linear score. Softmax converts the scores to
+    probabilities and the largest wins.
+
+36. What is the difference between fit and transform?
+    Fit learns values such as vocabulary and IDF. Transform applies existing
+    values to a new document using the same columns.
+
+37. How did you prevent leakage?
+    We removed repeated cleaned training examples, split the rows and fit
+    the sentiment vectorizer on the training part only.
+
+38. What is stratification?
+    It tries to keep class proportions similar in training and testing.
+
+39. Why use class_weight balanced?
+    Positive reviews dominate. Giving rarer classes more training weight
+    helps the model pay attention to them.
+
+40. Why can accuracy mislead here?
+    Positive examples alone make up about 86.27 percent of the test set.
+    An always-positive guess would miss every other class.
+
+41. What does precision tell you?
+    Of the reviews predicted to have a class, what fraction truly has that
+    label? The formula is TP / (TP + FP).
+
+42. What does recall tell you?
+    Of the actual examples of a class, what fraction did we find?
+    Recall is TP / (TP + FN).
+
+43. How is macro F1 computed?
+    Compute 2PR / (P + R) for each class and average the three values.
+    P means precision and R means recall in this formula.
+
+44. What did the confusion matrix reveal?
+    Of 87 neutral reviews, 26 were correctly predicted, 19 were called
+    negative and 42 positive. Neutral was the hardest class.
+
+45. Why use a Pipeline and Joblib?
+    The pipeline keeps feature columns aligned with learned classifier
+    weights. Joblib lets another run reuse both together.
+
+46. How are review percentages computed?
+    Divide a predicted class count by all classified reviews and multiply
+    by 100. Missing text contributes no prediction.
+
+47. Are frequent terms always advantages or complaints?
+    No. Counter measures occurrences. A word can appear in both classes.
+
+48. How does a product earn its final score?
+    Add 0.60 times cosine similarity, 0.25 times mean stars divided by five,
+    and 0.15 times the positive fraction.
+
+49. Why divide by five?
+    A five-star rating becomes one, comparable in scale to the other inputs.
+
+50. Can we promise a product is under $100?
+    Only when both price and comparable currency are known and the amount
+    is below 100. Our snapshot lacks explicit catalogue currencies.
+
+51. What are the main limitations of ranking?
+    Incomplete listings, uneven review coverage, weak labels and manually
+    chosen weights can change the order. Review counts do not adjust confidence.
+
+52. What simple alternatives could you compare?
+    Compare raw counts with TF-IDF or use the majority class as a baseline
+    for sentiment. Neither replaces the implemented Day 1 algorithms.
+
+53. How could you improve evaluation?
+    Collect human-checked neutral examples and hold out whole product IDs
+    to test how well predictions transfer to previously unseen products.
+
+
+SECTION 12: STREAMLIT FRONTEND AND APPLICATION INTEGRATION
+
+12.1  Running the website on this computer
+
+Open the VS Code terminal in nlp_project. The Windows Python launcher is py.
+
+    cd ShopSense
+    py -m pip install -r requirements.txt
+    py -m streamlit run app.py
+
+Installation is needed only when a dependency is missing. If already inside
+ShopSense, skip the cd command. Open the Local URL printed by Streamlit,
+normally http://localhost:8501. Keep the terminal running. Press Ctrl+C in
+that terminal when you want to stop the server. If a copy is already running,
+open its URL. A second copy may use a different port.
+
+Use py main.py for the original console demonstration. Running py app.py
+alone does not create a normal Streamlit browser session. Run Streamlit
+from the ShopSense folder so it reads .streamlit/config.toml. That small
+theme file sets a light background, navy text, blue actions, green accents,
+rounded corners and heading sizes. It contains no shopping logic.
+
+12.2  What the frontend does
+
+Streamlit is a Python library that runs a local web server. It displays
+Python output as interactive controls, text, images, charts and tables.
+The frontend is the part a shopper sees. The backend performs the data
+processing and calculations. Both parts are Python here. We can call a
+function in another file directly without creating a separate API server.
+
+For example, from modules.requirement_extraction import extract_requirements
+makes the function available in app.py. Calling extract_requirements(query)
+returns the dictionary described in Section 5. The words on a badge come
+from that dictionary. There is no second version of the language rules in
+the interface. Some imports are inside functions so the home screen can
+appear before the heavier NLP libraries have loaded.
+
+The page has one search form. Type a sentence in st.text_area and use
+Find My Device. A form sends the input together with the submit event.
+search_box connects the button to submit_search with on_click. This is
+a callback, a function Streamlit runs for the button event before redrawing
+the page. It strips outer spaces, records the submitted text and clears
+the last result. The results page uses a smaller search form. A blank
+submission gives a warning. The home shortcuts use real
+catalogue photos as examples of device categories. choose_query puts the
+category in the input and submits it to the same search as typed text.
+A shortcut does not choose or promote the pictured product in the ranking.
+
+12.3  A complete search from the browser to the results
+
+Try "I need wireless headphones for online classes with comfortable design."
+
+1. Streamlit reruns app.py. show_search gets the last submitted sentence.
+   extract_requirements reads the original punctuation and words. The tags
+   show headphones, online classes, wireless and comfortable. No budget
+   was requested. The phrase "a device under $100" alone gives a budget
+   and currency but no device. ShopSense asks for the missing category.
+
+2. find_products checks the three CSV files in data/processed. The small
+   load_processed_data function reads products.csv, reviews.csv and
+   product_features.csv in that order. The recommended column uses the
+   nullable Boolean type so an unanswered question stays missing.
+   If a CSV is absent, prepare_data can rebuild the tables from data/raw.
+   If the necessary originals are also missing the page explains the problem.
+
+3. search_index calls build_search_corpus(products, reviews, features) and
+   build_tfidf_index(corpus). It returns the corpus, the pair containing the
+   fitted vectorizer and matrix, and the review table. Day 1 preprocessing
+   runs inside the search functions. The original sentence is preserved
+   for extracting fields such as the dollar amount.
+
+4. search_products(query, corpus, index, request) applies the device and
+   specification checks, transforms the expanded query and compares vectors
+   with cosine similarity. The result is a DataFrame of candidates. It can
+   be empty. The page cannot confirm a budget without a comparable currency.
+   Price numbers without currency are shown exactly as unverified amounts.
+
+5. If candidates have individual reviews and a model is available, predictions
+   loads models/sentiment.joblib with Joblib. classify_reviews adds a sentiment
+   column using predict_multiple_reviews. We classify the table in one batch
+   and reuse it. When no candidates have review rows there is no reason to
+   load the classifier. The web page never trains a model. If the saved file
+   is missing, similarity and ratings can still produce a ranking. Run
+   py main.py to recreate the model, then search again.
+
+6. get_top_recommendations(hits, reviews) calls the existing ranking code.
+   It uses the weighted sum in Section 9. It keeps at most three different
+   product IDs. The result stored in the session has three parts, the top
+   table, individual review rows for those IDs, and the candidate count.
+   The first search can take tens of seconds. A spinner shows the wait.
+
+7. show_recommendations and product_card turn rows into cards. Each contains
+   the image, name, available brand and device, price, rating, scores and
+   evidence. A green badge marks the first product. A listed match is a
+   phrase or specification found by Day 1. It is not a lab test. Unknown
+   requirements and conflicting color fields stay visible. Only the short
+   card title is shortened. The detail window shows the complete name.
+
+In this dataset the example has 29 candidates. The first card is the MEE
+audio Air-Fi Runaway AF32 with similarity 0.3868 and final score 0.5812.
+It has 160 review records, 155 ratings and 137 predicted positive reviews.
+These are measured examples, not values inserted into the page. Changing
+the sentence can change the cosine similarity even for the same product.
+
+12.4  Reruns, session state and caching
+
+A normal Streamlit button press causes the Python page to run again. If we
+kept results only inside an if-button block, opening a comparison could
+make the cards disappear. st.session_state is a dictionary-like memory for
+one user's session. query holds the editable widget value. submitted holds
+the sentence used for the current results. results holds the result tuple.
+A new query clears the old tuple. New search also clears the input. A full
+browser reload or a new tab can create a fresh session.
+
+A cache reuses the output of an earlier computation. st.cache_resource
+shares expensive objects such as the catalogue index across reruns. We
+treat those tables as read-only. File modification times are cache keys,
+so when a submitted search sees changed source tables it can rebuild the
+index. The review and model times control the predictions cache. The
+underscore in _reviews tells Streamlit to skip hashing the large review
+table. The file version represents its contents. max_entries limits how
+many versions are kept. Session state stores a shopper's selection. The
+cache holds reusable data common to searches.
+
+12.5  Actual product photographs
+
+Datafiniti supplies multiple links in image_urls. The Amazon pictures
+are still in the raw Parquet images column. modules/product_images.py
+associates these with parent_asin and the matching product ASIN. Only
+HTTPS links on the listed image hosts are attempted. Pillow opens and
+checks the response. Broken links and known placeholder URLs are skipped.
+The helper can download a few different products concurrently to reduce
+setup time. It does not create any pictures.
+
+data/processed/product_images.parquet is an optional local photo cache.
+There is one row per recognized product, containing its ASIN, source URL
+and picture bytes. It was prepared for 149 recognized products. The cache
+lets these photos display without an internet connection. The number 149
+is smaller than 2,049 because many source rows are books, accessories and
+other entries outside the supported device categories.
+
+photo_library reads the cache. If an ASIN is absent, online_photo can try
+the original catalogue links and st.cache_data remembers the response.
+show_photo uses st.image and displays an Image unavailable placeholder for
+missing or invalid content. If you replace the catalogue, first run
+py main.py to refresh the processed CSVs, then, with internet access, run
+
+    py -m modules.product_images
+
+That optional step rebuilds the photo cache. It is unnecessary for a normal
+demo with the supplied files. The NLTK data must also be present for an
+offline demonstration. It is already installed on this computer.
+
+12.6  Details, review insights and charts
+
+A separate button key formed with product_id keeps the card controls
+distinct. Details & reviews opens show_details in an st.dialog. A dialog
+can rerun independently of the main page. Its tabs have on_change set to
+rerun. Checking each tab's open property lets us calculate frequent terms
+only when the review tab is selected.
+
+Overview shows the photo, full name, available fields and the source of
+the average. Description and Amazon features are read from the joined
+feature table. A missing description is labelled Not available in catalogue.
+Score breakdown displays the weights and the actual points returned by
+calculate_product_score. The displayed values are rounded after the sum.
+
+Review insights calls get_product_review_insights on the selected ID.
+There are three distinct kinds of evidence.
+
+* Original customer reviews are the first available text records for this
+  item, up to three. The customer's star rating is displayed separately.
+* Model-predicted sentiment comes from the saved text classifier. The
+  horizontal st.bar_chart takes a Pandas table with labels, percentages and
+  colors. The three percentages use only classified reviews. Rounding can
+  make their sum slightly different from 100 percent.
+* Average stars come from available ratings. A supplied Amazon average can
+  exist with zero individual review records here. Would recommend is the
+  percentage of customers who answered yes among people who answered that
+  question. It is independent of the model's predicted positive percentage.
+
+Frequently occurring words and pairs come from Counter in Section 8.
+They describe vocabulary in a predicted class. Always check the original
+text for context. When the product has no reviews, the page explains why
+the sentiment chart and example reviews are absent.
+
+12.7  Product comparison
+
+Compare devices opens a dialog. st.pills in multi-selection mode lets the
+shopper pick two or three of the current recommendations. The labels are
+short, while product_id identifies each item internally. A single selection
+shows a prompt. A single search result has no comparison button.
+
+comparison_fields builds a dictionary of real values per product. Pandas
+turns those dictionaries into columns. st.table displays the fields as
+rows. Green marks the highest available rating, similarity and final score
+when the numbers differ. We do not label a price cheaper when we cannot
+verify the currency. Missing comparison fields say Not available.
+
+12.8  Additional viva questions and answers
+
+54. What is Streamlit?
+    It is a Python library for building interactive web applications.
+
+55. Why did you choose it?
+    It can display our Python functions and Pandas tables directly. A
+    separate frontend language and a separate API are unnecessary here.
+
+56. Which file starts the web application?
+    app.py, launched with py -m streamlit run app.py from ShopSense.
+
+57. How does the button communicate with the backend?
+    It submits the form. Python reads the text and calls imported functions
+    using ordinary arguments and return values.
+
+58. Why use a form?
+    It lets someone finish typing before triggering a search.
+
+59. Why are there two query values?
+    query is the editable text. submitted is the last request sent to search.
+
+60. Why store results in session state?
+    So a rerun caused by a button or other interaction can redisplay them.
+
+61. How does a cache differ from session state?
+    A cache reuses expensive calculations. Session state holds the current
+    shopper's own inputs and results.
+
+62. When is the search index built again?
+    On a cold start or a cache miss, including a change to the CSV versions.
+
+63. Does every search train Logistic Regression?
+    No. The app uses the pipeline already saved by Day 1.
+
+64. What happens if the model file is missing?
+    The page warns the user and uses the available similarity and rating
+    components. It cannot claim positive or negative sentiment.
+
+65. What happens if one processed CSV is missing?
+    The app tries to rebuild all three from the original files using
+    prepare_data. A missing required source produces a visible error.
+
+66. Why do card buttons use product IDs?
+    The IDs keep different buttons and their review records tied to the
+    correct products, even when titles look similar.
+
+67. Why does a laptop have a rating but no review chart?
+    A source can provide an average and count without individual review
+    sentences. The model needs words for sentiment prediction.
+
+68. How do you display predicted sentiment?
+    Build a small DataFrame with one row per class and display its
+    percentages with st.bar_chart. No extra chart package is required.
+
+69. Why can the number of ratings differ from the number of reviews?
+    Some review rows lack a star rating. We preserve them and use the
+    correct denominator for each statistic.
+
+70. Why are some prices marked currency unknown?
+    The source contains the amount but no currency. Assuming dollars
+    could falsely claim that a product meets a budget.
+
+71. What is the advantage of using a dialog?
+    A user can examine one product or compare choices and then close the
+    window without losing the main search.
+
+72. How are the products selected for comparison?
+    The selected ID list filters the current top table. No second ranking
+    or invented comparison data is used.
+
+73. How would you verify the browser and console agree?
+    Run the same wording with the same data and model. Compare product
+    IDs, similarities, rating sources, sentiment percentages and scores.
