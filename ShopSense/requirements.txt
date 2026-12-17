@@ -1,0 +1,9 @@
+pandas
+numpy
+scikit-learn
+nltk
+joblib
+matplotlib
+pyarrow
+streamlit>=1.62
+pillow
